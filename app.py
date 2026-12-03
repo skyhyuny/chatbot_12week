@@ -47,6 +47,33 @@ API_KEY = get_secret("GEMINI_API_KEY")
 MODEL = get_secret("GEMINI_MODEL", "gemini-flash-latest")
 
 
+# Gemini 서버 혼잡(503/429) 시 잠시 기다렸다 재시도하고, 계속 혼잡하면 다른 모델로 대체
+RETRY_MARKERS = ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "overloaded", "high demand")
+FALLBACK_MODELS = ["gemini-4-hydrogen", "gemini-flash-latest", "gemini-flash-lite-latest"]
+
+
+async def generate_with_retry(client, model_state: dict, contents, config):
+    """첫 호출에서 응답한 모델을 기억해 같은 질문 안에서는 그 모델만 사용"""
+    if model_state.get("model"):
+        candidates = [model_state["model"]]
+    else:
+        candidates = [MODEL] + [m for m in FALLBACK_MODELS if m != MODEL]
+    last_err = None
+    for m in candidates:
+        for attempt in range(3):
+            try:
+                resp = await client.aio.models.generate_content(model=m, contents=contents, config=config)
+                model_state["model"] = m
+                return resp
+            except Exception as e:
+                last_err = e
+                if any(k in str(e) for k in RETRY_MARKERS):
+                    await asyncio.sleep(2 * (attempt + 1))
+                    continue
+                raise
+    raise last_err
+
+
 def mask_args(args: dict) -> dict:
     """도구 인자 중 민감 정보(키·토큰 등)는 화면에 표시하지 않음"""
     return {k: ("****" if SENSITIVE.search(k) else v) for k, v in (args or {}).items()}
@@ -70,6 +97,7 @@ async def run_chat(history: list[dict], question: str):
     """질문 1건 처리: Gemini가 도구를 고르면 MCP로 실행하고 결과를 돌려주는 과정을 반복"""
     client = genai.Client(api_key=API_KEY)
     calls_log = []
+    model_state = {}
     async with Client(MCP_URL) as mcp:
         mcp_tools = await mcp.list_tools()
         decls = [types.FunctionDeclaration(name=t.name, description=t.description or "",
@@ -83,9 +111,10 @@ async def run_chat(history: list[dict], question: str):
         contents.append(types.Content(role="user", parts=[types.Part.from_text(text=question)]))
 
         for _ in range(6):  # 도구 호출 최대 6단계
-            resp = await client.aio.models.generate_content(model=MODEL, contents=contents, config=config)
+            resp = await generate_with_retry(client, model_state, contents, config)
             fcalls = resp.function_calls or []
             if not fcalls:
+                st.session_state["last_model"] = model_state.get("model", MODEL)
                 return (resp.text or "").strip(), calls_log
             contents.append(resp.candidates[0].content)   # 모델 응답(사고 서명 포함) 보존
             parts = []
@@ -102,7 +131,9 @@ async def run_chat(history: list[dict], question: str):
         return "도구 호출 단계가 너무 많아 답변을 마치지 못했습니다. 질문을 나눠서 다시 시도해 주세요.", calls_log
 
 
-def show_calls(calls):
+def show_calls(calls, model=None):
+    if model:
+        st.caption(f"🤖 응답 모델: {model}")
     if not calls:
         st.caption("🔧 도구 호출 없음 (도구로 답할 수 없는 질의이거나 도구가 필요 없는 질의)")
         return
@@ -138,7 +169,7 @@ for m in st.session_state.messages:
     with st.chat_message(m["role"] if m["role"] == "user" else "assistant"):
         st.markdown(m["text"])
         if m["role"] == "model":
-            show_calls(m.get("calls", []))
+            show_calls(m.get("calls", []), m.get("model"))
 
 if q := st.chat_input("예: 서울의 앞으로 3일 날씨를 분석해줘"):
     with st.chat_message("user"):
@@ -146,11 +177,13 @@ if q := st.chat_input("예: 서울의 앞으로 3일 날씨를 분석해줘"):
     history = [{"role": m["role"], "text": m["text"]} for m in st.session_state.messages]
     with st.chat_message("assistant"):
         with st.spinner("도구를 선택하고 데이터를 조회하는 중…"):
+            st.session_state["last_model"] = None
             try:
                 answer, calls = asyncio.run(run_chat(history, q))
             except Exception as e:
                 answer, calls = f"오류가 발생했습니다: {type(e).__name__}: {e}", []
+        used_model = st.session_state.get("last_model")
         st.markdown(answer)
-        show_calls(calls)
+        show_calls(calls, used_model)
     st.session_state.messages.append({"role": "user", "text": q})
-    st.session_state.messages.append({"role": "model", "text": answer, "calls": calls})
+    st.session_state.messages.append({"role": "model", "text": answer, "calls": calls, "model": used_model})
